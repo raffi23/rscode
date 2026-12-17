@@ -1625,3 +1625,7 @@ A separate GPUI trace compared the base and the Explorer and Settings fixes befo
 ## Website metadata
 
 - Jekyll SEO Tag (`lib/template.html`) shares page fields across social cards. VitePress (`src/node/build/render.ts`, `renderPage`) merges page metadata during static rendering. RSCode uses TanStack Start’s prerendered head with `site/src/seo.ts` (`pageHead`) so crawlers get the metadata without running JavaScript. Public URLs follow nginx directory paths.
+
+## Authentication routing (fork)
+
+This fork routes `vscode.authentication` to the extension host's own providers instead of leaving it inert: `session.rs` answers `MainThreadAuthentication.$getSession` with a session `ExtHostAuthentication.$getSessions` returns, or one from `$createSession` when the caller sets `createIfNone` or `forceNewSession`. The built-in `github-authentication` extension is scanned again, so GitHub Pull Requests and Issues can sign in. Left out: the extension access prompts, an accounts menu, and the dynamic providers. Microsoft sign-in, Settings Sync and AI stay removed.

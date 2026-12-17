@@ -20,8 +20,8 @@ impl ScannedExtension {
     }
 }
 
-/// Built-in extension folders the port does not ship: sign-in, AI, and Microsoft tunnels (port/notes.md).
-pub const REMOVED_BUILTINS: [&str; 5] = ["copilot", "github-authentication", "microsoft-authentication", "prompt-basics", "tunnel-forwarding"];
+/// Built-in extension folders the port does not ship: Microsoft sign-in, AI, and Microsoft tunnels (port/notes.md).
+pub const REMOVED_BUILTINS: [&str; 4] = ["copilot", "microsoft-authentication", "prompt-basics", "tunnel-forwarding"];
 /// Upstream's product leaves these out too (build/lib/extensions.ts excludedExtensions); api-tests load theirs as development extensions.
 const TEST_BUILTINS: [&str; 4] = ["vscode-api-tests", "vscode-colorize-tests", "vscode-colorize-perf-tests", "vscode-test-resolver"];
 

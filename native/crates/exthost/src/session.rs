@@ -234,6 +234,8 @@ pub struct Session {
     pub storage: Option<MainThreadStorage>,
     /// Extension secrets; without it every MainThreadSecretState call answers `undefined`.
     pub secrets: Option<MainThreadSecretState>,
+    /// Authentication providers the host registered (`$registerAuthenticationProvider`): id to label.
+    auth_providers: HashMap<String, String>,
     /// The disk and its watchers; without it file calls answer `undefined` and no file events reach the host.
     pub files: Option<MainThreadFiles>,
     /// Workspace search; without it `findFiles` and `findTextInFiles` answer `undefined`.
@@ -283,6 +285,7 @@ impl Session {
             configuration: None,
             storage: None,
             secrets: None,
+            auth_providers: HashMap::new(),
             files: None,
             workspace: None,
             workspace_trusted: true,
@@ -785,6 +788,57 @@ impl Session {
         }
     }
 
+    /// `ExtHostAuthentication.$getSessions` of a provider; empty when the host has none or fails.
+    fn auth_sessions(&mut self, provider: &str, scopes: &Value, options: Value) -> Vec<Value> {
+        let args = vec![Arg::Json(json!(provider)), Arg::Json(scopes.clone()), Arg::Json(options)];
+        match self.request("ExtHostAuthentication", "$getSessions", args, Some(Duration::from_secs(30))) {
+            Ok(CallResult::Ok(Reply::Json(Value::Array(sessions)))) => sessions,
+            _ => Vec::new(),
+        }
+    }
+
+    /// mainThreadAuthentication.ts `$getAccounts`: the accounts of a provider's sessions, once each.
+    fn auth_accounts(&mut self, provider: &Value) -> Value {
+        let Some(provider) = provider.as_str() else { return json!([]) };
+        let mut accounts: Vec<Value> = Vec::new();
+        for session in self.auth_sessions(provider, &Value::Null, json!({})) {
+            let account = session["account"].clone();
+            if account.is_object() && !accounts.iter().any(|known| known["id"] == account["id"]) {
+                accounts.push(account);
+            }
+        }
+        json!(accounts)
+    }
+
+    /// mainThreadAuthentication.ts `$getSession` without the extension access prompts: an existing session of the
+    /// provider, else a new one when the caller asked for it (`createIfNone`, `forceNewSession`), else `undefined`.
+    fn auth_get_session(&mut self, provider: &Value, scopes: &Value, options: &Value) -> Reply {
+        let (Some(provider), true) = (provider.as_str().map(str::to_owned), scopes.is_array()) else { return Reply::Empty };
+        if !self.auth_providers.contains_key(&provider) {
+            let event = json!(format!("onAuthenticationRequest:{provider}"));
+            let _ = self.request("ExtHostExtensionService", "$activateByEvent", vec![Arg::Json(event), Arg::Json(json!(0))], Some(Duration::from_secs(30)));
+            if !self.auth_providers.contains_key(&provider) {
+                return Reply::Empty;
+            }
+        }
+        let wanted = |key: &str| !matches!(options[key], Value::Null | Value::Bool(false));
+        let account = options["account"].clone();
+        let account_option = if account.is_object() { json!({ "account": account }) } else { json!({}) };
+        if !wanted("forceNewSession") {
+            if let Some(session) = self.auth_sessions(&provider, scopes, account_option.clone()).into_iter().next() {
+                return Reply::Json(session);
+            }
+        }
+        if !wanted("createIfNone") && !wanted("forceNewSession") {
+            return Reply::Empty;
+        }
+        let args = vec![Arg::Json(json!(provider)), Arg::Json(scopes.clone()), Arg::Json(account_option)];
+        match self.request("ExtHostAuthentication", "$createSession", args, None) {
+            Ok(CallResult::Ok(Reply::Json(session))) => Reply::Json(session),
+            _ => Reply::Empty,
+        }
+    }
+
     /// Host console, errors and logger lines go to stderr, the port's log.
     fn handle_host_request(&mut self, proxy: &str, method: &str, args: &[Arg]) -> Reply {
         *self.log.host_calls.entry(format!("{proxy}.{method}")).or_default() += 1;
@@ -840,9 +894,37 @@ impl Session {
             ("MainThreadUrls", "$createAppUri") => return Reply::Json(app_uri(&arg(0))),
             // product.json has no `enableTelemetry`: upstream's NullTelemetryService drops extension events, and so does the port.
             ("MainThreadTelemetry", "$publicLog" | "$publicLog2") => {}
-            // No sign-in and no AI in the port: these APIs stay callable and report nothing.
+            // Sign-in without UI: the host's own providers (github-authentication) keep their sessions, the session thread
+            // only routes `vscode.authentication` calls to them (mainThreadAuthentication.ts, minus the access prompts).
+            ("MainThreadAuthentication", "$registerAuthenticationProvider") => {
+                let details = arg(0);
+                if let Some(id) = details["id"].as_str() {
+                    self.auth_providers.insert(id.to_owned(), details["label"].as_str().unwrap_or(id).to_owned());
+                }
+            }
+            ("MainThreadAuthentication", "$unregisterAuthenticationProvider") => {
+                if let Some(id) = arg(0).as_str() {
+                    self.auth_providers.remove(id);
+                    self.notify("ExtHostAuthentication", "$onDidUnregisterAuthenticationProvider", vec![json!(id)]);
+                }
+            }
+            ("MainThreadAuthentication", "$sendDidChangeSessions") => {
+                if let Some(id) = arg(0).as_str() {
+                    let label = self.auth_providers.get(id).cloned().unwrap_or_else(|| id.to_owned());
+                    self.notify("ExtHostAuthentication", "$onDidChangeAuthenticationSessions", vec![json!(id), json!(label)]);
+                }
+            }
+            ("MainThreadAuthentication", "$getSession") => return self.auth_get_session(&arg(0), &arg(1), &arg(4)),
+            ("MainThreadAuthentication", "$getAccounts") => return Reply::Json(self.auth_accounts(&arg(0))),
+            ("MainThreadAuthentication", "$removeSession") => {
+                if let (Some(provider), Some(session)) = (arg(0).as_str().map(str::to_owned), arg(1).as_str().map(str::to_owned)) {
+                    if let Err(error) = self.request("ExtHostAuthentication", "$removeSession", vec![Arg::Json(json!(provider)), Arg::Json(json!(session))], Some(Duration::from_secs(30))) {
+                        eprintln!("[exthost] removing a {provider} session failed: {error:#}");
+                    }
+                }
+            }
+            // No AI in the port: these APIs stay callable and report nothing.
             ("MainThreadLanguageModelTools", "$getTools")
-            | ("MainThreadAuthentication", "$getAccounts")
             | ("MainThreadLanguageModels", "$selectChatModels")
             | (
                 "MainThreadChatAgents2",
